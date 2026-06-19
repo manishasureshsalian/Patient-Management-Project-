@@ -9,23 +9,28 @@ router.post('/book-appointment', (req, res) => {
         return res.status(400).json({ error: 'Doctor ID, Patient ID, date, and time are required' });
     }
 
-    const checkAvailabilitySql = `
-        SELECT * FROM calendar 
-        WHERE Doctor_id = ? AND date = ? AND Status = 'available' 
-        AND start_time <= ? AND end_time >= ? 
-        AND (SELECT COUNT(*) FROM appointment WHERE Doctor_id = ? AND Date = ? AND time = ?) < max_appointments
+    // Reject past dates
+    if (new Date(date) < new Date(new Date().toDateString())) {
+        return res.status(400).json({ error: 'Cannot book appointments for past dates' });
+    }
+
+    // Check if doctor is explicitly blocked for this date, otherwise treat as available
+    const checkBlockedSql = `
+        SELECT Status FROM calendar 
+        WHERE Doctor_id = ? AND date = ? AND Status IN ('blocked', 'holiday')
+        LIMIT 1
     `;
 
-    db.query(checkAvailabilitySql, [doctor_id, date, time, time, doctor_id, date, time], (err, results) => {
+    db.query(checkBlockedSql, [doctor_id, date], (err, blocked) => {
         if (err) return res.status(500).json({ error: 'Database error', details: err });
 
-        if (results.length === 0) {
-            return res.status(400).json({ error: 'No available slots for the selected time' });
+        if (blocked.length > 0) {
+            return res.status(400).json({ error: `Doctor is not available on this date (${blocked[0].Status})` });
         }
 
         const bookAppointmentSql = `
             INSERT INTO appointment (Doctor_id, Patient_id, Date, time, Status) 
-            VALUES (?, ?, ?, ?, 'pending')
+            VALUES (?, ?, ?, ?, 'Pending')
         `;
 
         db.query(bookAppointmentSql, [doctor_id, patient_id, date, time], (err, result) => {
@@ -468,38 +473,61 @@ router.get('/check-doctor-availability', (req, res) => {
             return res.json({ doctors, events: [] });
         }
 
-        // Query to fetch available days for the selected doctor
-        const getCalendarSql = `
+        // Fetch only blocked/holiday dates for this doctor (future dates).
+        // All other future dates are treated as available.
+        const getBlockedSql = `
             SELECT c.Calendar_id, c.Doctor_id, c.Status, c.date, c.start_time, c.end_time, c.Description
             FROM calendar c
-            WHERE c.Doctor_id = ? AND c.Status = 'available'
+            WHERE c.Doctor_id = ? AND c.date >= CURDATE() AND c.Status IN ('blocked', 'holiday')
             ORDER BY c.date ASC
         `;
 
-        db.query(getCalendarSql, [doctorId], (err, calendar) => {
+        db.query(getBlockedSql, [doctorId], (err, blocked) => {
             if (err) {
                 console.error('Error fetching calendar:', err);
                 return res.status(500).json({ error: 'Database error' });
             }
 
-            console.log('Calendar entries:', calendar); // Debug log
+            // Generate available events for next 365 days, excluding blocked dates
+            const blockedDates = new Set(blocked.map(r => r.date.toISOString().split('T')[0]));
+            const events = [];
+            const today = new Date();
 
-            // Map calendar entries to events
-            const events = calendar.map(row => ({
-                id: row.Calendar_id,
-                title: 'Available',
-                start: `${row.date.toISOString().split('T')[0]}T${row.start_time}`,
-                end: `${row.date.toISOString().split('T')[0]}T${row.end_time}`,
-                color: '#28a745',
-                description: row.Description || '',
-                editable: false,
-                // Additional properties for styling
-                textColor: '#fff',
-                borderColor: '#28a745',
-                className: 'available-slot'
-            }));
+            for (let i = 0; i < 365; i++) {
+                const d = new Date(today);
+                d.setDate(today.getDate() + i);
+                const dateStr = d.toISOString().split('T')[0];
 
-            console.log('Sending events:', events); // Debug log
+                if (!blockedDates.has(dateStr)) {
+                    events.push({
+                        id: `avail-${doctorId}-${dateStr}`,
+                        title: 'Available',
+                        start: `${dateStr}T09:00:00`,
+                        end: `${dateStr}T17:00:00`,
+                        color: '#28a745',
+                        description: 'Regular working hours',
+                        editable: false,
+                        textColor: '#fff',
+                        borderColor: '#28a745',
+                        className: 'available-slot'
+                    });
+                }
+            }
+
+            // Also include blocked/holiday events so the calendar shows them
+            blocked.forEach(row => {
+                events.push({
+                    id: row.Calendar_id,
+                    title: row.Status.charAt(0).toUpperCase() + row.Status.slice(1),
+                    start: `${row.date.toISOString().split('T')[0]}T${row.start_time}`,
+                    end: `${row.date.toISOString().split('T')[0]}T${row.end_time}`,
+                    color: row.Status === 'holiday' ? '#9e9e9e' : '#f44336',
+                    description: row.Description || '',
+                    editable: false,
+                    textColor: '#fff',
+                });
+            });
+
             res.json({ doctors, events });
         });
     });
